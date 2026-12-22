@@ -14,7 +14,7 @@ jobs:
           POSTGRES_DB: scholarflow_dev_ci
           POSTGRES_PASSWORD: ${{ github.run_id }}-ci-ephemeral
         ports:
-          - 127.0.0.1:55432:5432
+          - 55432:5432
         options: >-
           --health-cmd "pg_isready -U scholarflow -d scholarflow_dev_ci"
           --health-interval 5s --health-timeout 5s --health-retries 12
@@ -23,10 +23,10 @@ jobs:
       SCHOLARFLOW_DB: scholarflow_dev_ci
       SCHOLARFLOW_DB_PORT: '55432'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
       - name: Install dependencies
