@@ -1,0 +1,41 @@
+name: ScholarFlow QA
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      database:
+        image: pgvector/pgvector:pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+        env:
+          POSTGRES_USER: scholarflow
+          POSTGRES_DB: scholarflow_dev_ci
+          POSTGRES_PASSWORD: ${{ github.run_id }}-ci-ephemeral
+        ports:
+          - 127.0.0.1:55432:5432
+        options: >-
+          --health-cmd "pg_isready -U scholarflow -d scholarflow_dev_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      PGPASSWORD: ${{ github.run_id }}-ci-ephemeral
+      SCHOLARFLOW_DB: scholarflow_dev_ci
+      SCHOLARFLOW_DB_PORT: '55432'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: python -m pip install -r backend/requirements.txt -r experiments/retrieval/requirements.txt
+      - name: Prepare temporary database
+        run: |
+          for name in JWT_SECRET DEMO_A DEMO_B; do
+            echo "SCHOLARFLOW_${name}=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          done
+          python -c "import os, psycopg; psycopg.connect(host='127.0.0.1', port=os.environ['SCHOLARFLOW_DB_PORT'], user='scholarflow', dbname=os.environ['SCHOLARFLOW_DB'], autocommit=True).execute('CREATE EXTENSION vector')"
+      - name: Check migrations, offline regression and owner isolation
+        run: bash backend/tests/run_qa.sh
