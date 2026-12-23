@@ -1,4 +1,4 @@
-# ScholarFlow
+# ScholarFlow-个人科研助手
 
 ScholarFlow 是一款在个人电脑上运行的 AI 论文阅读与研究工具。你可以把 PDF 拖进文献库，在同一个界面阅读正文、对照译文、向 AI 提问，再从回答中的引用跳回论文核对证据。
 
