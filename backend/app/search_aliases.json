@@ -1,0 +1,6 @@
+{
+  "对比": "compare", "比较": "compare", "实验": "experiments", "方法": "method",
+  "消融": "ablation", "训练": "training", "推理": "inference", "结果": "results",
+  "数据集": "dataset", "模型": "model", "评价": "evaluation", "性能": "performance",
+  "局限": "limitations", "结论": "conclusion", "损失": "loss", "重排序": "reranking"
+}

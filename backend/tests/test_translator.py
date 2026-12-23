@@ -13,7 +13,8 @@ class TranslationChecks(unittest.TestCase):
         result = validate(SOURCE, RAW, 277)
         self.assertEqual(result.text, RAW)
         self.assertIn("顺序", result.warnings[0])
-        self.assertEqual(glossary(SOURCE)["reranker"], "重排序器")
+        self.assertEqual(glossary(SOURCE), {})
+        self.assertEqual(glossary(SOURCE, {"reranker":"重排序器","absent":"无"}), {"reranker":"重排序器"})
 
     def test_reject_changed_details(self):
         for bad in (RAW.replace("40 ms",""), RAW+" [12]", RAW+" 99",

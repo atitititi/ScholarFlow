@@ -1,4 +1,6 @@
 """Only published, authorized versions participate in either ranking."""
+import json
+from pathlib import Path
 import re
 from typing import Literal
 from uuid import UUID
@@ -37,14 +39,16 @@ class Search(BaseModel):
         return self
 
 
-TERMS = {"对比": "compare", "比较": "compare", "实验": "experiments", "方法": "method",
-         "消融": "ablation", "训练": "training", "推理": "inference", "结果": "results",
-         "数据集": "dataset", "模型": "model", "评价": "evaluation", "性能": "performance",
-         "局限": "limitations", "结论": "conclusion", "损失": "loss", "重排序": "reranking"}
+# Optional lexical hints affect BM25 only, never answer generation or evidence checks.
+_aliases = Path(__file__).with_name("search_aliases.json")
+TERMS = json.loads(_aliases.read_text("utf8")) if _aliases.is_file() else {}
 
 
 def expand(query):
-    return query + " " + " ".join(TERMS[w] for w in re.findall("|".join(TERMS), query))
+    if not TERMS:
+        return query
+    matches = re.findall("|".join(map(re.escape, TERMS)), query)
+    return " ".join([query] + [TERMS[w] for w in matches])
 
 
 def encode(texts):

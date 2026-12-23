@@ -35,6 +35,27 @@ class AuthTest(unittest.TestCase):
                 raise AssertionError("请先运行 backend.setup_local")
             cls.headers[name] = {"Authorization": "Bearer " + result.json()["access_token"]}
 
+    def test_register(self):
+        from sqlalchemy import delete
+        from backend.app.models import User
+        path = ROOT + "/auth/register"
+        data = dict(username="test_" + uuid4().hex[:22], password=uuid4().hex)
+        with patch.dict(os.environ, SCHOLARFLOW_REGISTRATION="0"):
+            self.assertEqual(self.client.post(path, json=data).status_code, 403)
+        with patch.dict(os.environ, SCHOLARFLOW_REGISTRATION="1"):
+            self.assertEqual(self.client.post(path, json={**data, "password":"short"}).status_code, 422)
+            result = self.client.post(path, json=data)
+            self.assertEqual(result.status_code, 201)
+            try:
+                headers = {"Authorization": "Bearer " + result.json()["access_token"]}
+                self.assertEqual(self.client.get(ROOT + "/auth/me", headers=headers).json()["username"], data["username"])
+                self.assertEqual(self.client.get(ROOT + "/shelf", headers=headers).json()["items"], [])
+                self.assertEqual(self.client.post(path, json=data).status_code, 409)
+                self.assertEqual(self.client.post(ROOT + "/auth/login", json=data).status_code, 200)
+            finally:
+                with self.client.app.state.engine.begin() as db:
+                    db.execute(delete(User).where(User.username == data["username"]))
+
     def test_identity(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
         ids = set()

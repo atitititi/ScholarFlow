@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from .app.db import create_db_engine
@@ -92,6 +92,9 @@ def run_one(engine, recognize, job_id=None, *, index=False):
     return True
 
 
+DESKTOP_LOCK = 81230093
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", action="store_true", help="Index each newly parsed PDF locally")
@@ -102,6 +105,20 @@ def main():
     if args.cleanup_only:
         print("pending files:", retry_files(engine))
         return
+    if engine.url.database == "scholarflow_local" and not args.once:
+        with engine.connect() as guard:
+            if not guard.scalar(text("select pg_try_advisory_lock(:k)"), {"k": DESKTOP_LOCK}):
+                raise SystemExit("Desktop worker already running")
+            guard.commit()
+            try:
+                consume(engine, args)
+            finally:
+                guard.execute(text("select pg_advisory_unlock(:k)"), {"k": DESKTOP_LOCK})
+    else:
+        consume(engine, args)
+
+
+def consume(engine, args):
     with httpx.Client(base_url="http://127.0.0.1:8081", trust_env=False, timeout=300) as client:
         def recognize(data, n):
             return client.post("/ocr/pdf", params={"start_page": n, "end_page": n},

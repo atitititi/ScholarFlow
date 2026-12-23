@@ -3,13 +3,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
+import os
 import jwt
+from sqlalchemy.dialects.postgresql import insert
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, FileResponse
-from pathlib import Path
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import select, text
@@ -33,6 +34,11 @@ class Login(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=1, max_length=64)
     password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class Registration(Login):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[\p{L}\p{N}_-]+$")
+    password: SecretStr = Field(min_length=10, max_length=256)
 
 
 class Token(BaseModel):
@@ -82,25 +88,31 @@ def current_user(request: Request, auth: HTTPAuthorizationCredentials | None = D
     return user
 
 
-def create_app():
+def create_app(*, local=False):
     @asynccontextmanager
     async def lifespan(app):
         engine = create_db_engine()
         try:
-            app.state.signing_key = credential("jwt_secret")
+            if not local:
+                app.state.signing_key = credential("jwt_secret")
             try:
                 with engine.connect() as connection:
-                    connection.execute(text("SELECT password_hash, auth_version FROM users, import_sources, "
+                    connection.execute(text("SELECT password_hash, auth_version, document_versions.publication_year, "
+                                            "document_versions.glossary, document_versions.term_revision, translations.source_sha "
+                                            "FROM users, document_versions, import_sources, "
                                             "reading_progress, shelf_preferences, chat_turns, translations, translation_keys, "
                                             "comparisons, research_turns, pending_file_cleanup, retired_upload_keys LIMIT 0"))
             except SQLAlchemyError:
                 raise RuntimeError("无法连接应用库或表结构缺失，请检查数据库配置和 Alembic 迁移") from None
             app.state.engine = engine
+            if local:
+                from .desktop import provision
+                provision(app, engine)
             yield
         finally:
             engine.dispose()
 
-    app = FastAPI(title="ScholarFlow · Research", version="0.9", lifespan=lifespan,
+    app = FastAPI(title="ScholarFlow · Research", version="0.10", lifespan=lifespan,
                   description="先点 Authorize 粘贴 8090 的 JWT。收到 401 时请重新登录并更新授权。"
                               "8091 演示口令和令牌不适用。新上传任务等待后续解析进程。",
                   responses={code: {"model": Failure, "description": message}
@@ -120,12 +132,11 @@ def create_app():
     app.include_router(chat.routes(current_user, session), prefix=ROOT)
     app.include_router(translations.routes(current_user, session), prefix=ROOT)
     app.include_router(compare.routes(current_user, session), prefix=ROOT)
+    from . import assistant
+    app.include_router(assistant.routes(current_user, session), prefix=ROOT)
     app.include_router(research.routes(current_user, session), prefix=ROOT)
     app.include_router(deletion.routes(current_user, session), prefix=ROOT)
 
-    @app.get("/reader", include_in_schema=False)
-    def reader():
-        return FileResponse(Path(__file__).with_name("reader.html"))
     hasher = PasswordHasher()
     dummy = hasher.hash(uuid4().hex)
 
@@ -155,6 +166,20 @@ def create_app():
         db.execute(text("SELECT 1"))
         return {"status": "ok"}
 
+    @app.post(ROOT + "/auth/register", status_code=201)
+    def register(body: Registration, db: Session = Depends(session)) -> Token:
+        if os.getenv("SCHOLARFLOW_REGISTRATION") != "1":
+            raise HTTPException(403, "registration_closed")
+        password = body.password.get_secret_value()
+        if not password.strip():
+            raise HTTPException(422, "invalid_input")
+        uid = db.scalar(insert(User).values(username=body.username, password_hash=hasher.hash(password))
+                        .on_conflict_do_nothing(index_elements=[User.username]).returning(User.id))
+        if not uid:
+            raise HTTPException(409, "username_taken")
+        db.commit()
+        return issue_token(db.get(User, uid))
+
     @app.post(ROOT + "/auth/login")
     def login(body: Login, db: Session = Depends(session)) -> Token:
         user = db.scalar(select(User).filter_by(username=body.username))
@@ -165,6 +190,9 @@ def create_app():
             raise HTTPException(401, "unauthenticated") from None
         if not encoded:
             raise HTTPException(401, "unauthenticated")
+        return issue_token(user)
+
+    def issue_token(user: User) -> Token:
         now = datetime.now(timezone.utc)
         claims = dict(sub=str(user.id), ver=user.auth_version, iss=ISSUER, aud=AUDIENCE,
                       iat=now, exp=now + timedelta(seconds=TTL), jti=uuid4().hex)
@@ -188,4 +216,11 @@ def create_app():
             raise HTTPException(404, "not_found")
         return Entry(doc_id=doc.id, filename=doc.filename)
 
+    if local:
+        from .desktop import install
+        install(app, current_user, session)
     return app
+
+
+def create_desktop():
+    return create_app(local=True)

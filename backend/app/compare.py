@@ -86,8 +86,9 @@ def explicit(key, text):
 
 
 def extract(query, evidence):
+    model_name, base_url = config.model_settings()
     with tracing_context(enabled=False), httpx.Client(trust_env=False, follow_redirects=False) as client:
-        model = ChatOpenAI(model=config.MODEL, base_url=config.BASE_URL, api_key=config.api_key(interactive=False),
+        model = ChatOpenAI(model=model_name, base_url=base_url, api_key=config.api_key(interactive=False, base_url=base_url),
                            http_client=client, use_responses_api=False, max_retries=0, timeout=45,
                            max_tokens=700, http_socket_options=())
         msg = model.invoke([("system", PROMPT), ("user", json.dumps(

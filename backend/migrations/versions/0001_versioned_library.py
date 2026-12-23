@@ -1,7 +1,7 @@
 """versioned library
 
 Revision ID: 0001
-Revises: 
+Revises:
 Create Date: 2026-12-22 13:19:21.365328
 
 """

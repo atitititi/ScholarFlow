@@ -40,6 +40,9 @@ class Version(Base):
     document_id: Mapped[UUID]
     sha256: Mapped[str]
     parser_version: Mapped[str]
+    publication_year: Mapped[int | None]
+    glossary: Mapped[str] = mapped_column(server_default="{}")
+    term_revision: Mapped[int] = mapped_column(server_default="0")
     __table_args__ = (
         ForeignKeyConstraint(["owner_id", "document_id"], ["documents.owner_id", "documents.id"]),
         UniqueConstraint("owner_id", "sha256", "parser_version"),
@@ -226,6 +229,7 @@ class Translation(Base):
     paragraph: Mapped[int]
     fingerprint: Mapped[str] = mapped_column(index=True)
     translator: Mapped[str]
+    source_sha: Mapped[str | None]
     state: Mapped[str]
     output: Mapped[str | None]
     error: Mapped[str | None]

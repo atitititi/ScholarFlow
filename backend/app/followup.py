@@ -59,17 +59,26 @@ class State(TypedDict, total=False):
     stop: str
 
 
-def run(sources, *, ask, read, check, excerpt, deadline):
+def run(sources, *, ask, read, check, excerpt, deadline, cancelled=lambda: False):
     """Acyclic graph. Only the first pass is allowed to propose a tool."""
+    def interrupt():
+        if cancelled():
+            return "cancelled"
+        if monotonic() >= deadline:
+            return "deadline"
+        return None
+
     def model(state):
         first = state["calls"] == 0
-        if monotonic() >= deadline:
-            return {"stop": "deadline", "action": None}
+        if reason := interrupt():
+            return {"stop": reason, "action": None}
         try:
             raw, usage = ask(state["sources"], first)
         except HTTPException:
             raise
         except Exception:
+            if reason := interrupt():
+                return dict(stop=reason, calls=state["calls"]+1, action=None)
             if first:
                 raise
             return {"stop": "model_failed", "calls": 2, "action": None}
@@ -77,8 +86,10 @@ def run(sources, *, ask, read, check, excerpt, deadline):
         for k, v in usage.items():
             if isinstance(v, int):
                 totals[k] = totals.get(k, 0) + v
-        facts, gap, action = check(raw, state["sources"])
         change = dict(usage=totals, calls=state["calls"]+1, action=None)
+        if reason := interrupt():
+            return dict(change, stop=reason)
+        facts, gap, action = check(raw, state["sources"])
         if not first and (not facts or gap in ("invalid_format", "invalid_citation", "invalid_tool")):
             return dict(change, stop=gap or "missing_evidence")
         change.update(facts=facts, gap=gap)
@@ -92,8 +103,8 @@ def run(sources, *, ask, read, check, excerpt, deadline):
 
     def tool(state):
         action = state["action"]
-        if monotonic() >= deadline:
-            return {"stop": "deadline"}
+        if reason := interrupt():
+            return {"stop": reason}
         label = action.target
         try:
             rows, label = read(action, state["sources"])
@@ -103,6 +114,8 @@ def run(sources, *, ask, read, check, excerpt, deadline):
             return {"stop": "lookup_failed", "trace": [dict(tool=action.tool, target=label, count=0)]}
         except (ValidationError, ValueError):
             return {"stop": "invalid_tool"}
+        if reason := interrupt():
+            return {"stop": reason}
         seen = {str(h["chunk_id"]) for h in state["sources"].values()}
         extra = []
         for row in rows:

@@ -125,6 +125,57 @@ class Imports(unittest.TestCase):
             self.assertEqual(retry_files(self.engine), 1)
         self.assertEqual(retry_files(self.engine), 0)
 
+    def test_translation_resume(self):
+        from backend.app.translator import Result, translator
+        item=self.upload().json()
+        raw='<a id="pdf-page-1"></a>\n\n[PDF 第 1 页 / 共 1 页](./source.pdf#page=1)\n\nA bank.\n\nOther.\n\nThird.\n\n<table></table>'
+        run_one(self.engine,lambda data,n:raw,UUID(item["job_id"]))
+        base=ROOT+"/documents/"+item["doc_id"]
+        params={"version":item["version"]}
+        def terms(revision,word,auth=None):
+            return self.c.put(base+"/glossary",params=params,headers=auth or self.a,
+                              json=dict(revision=revision,terms={"bank":word,"apple":"苹果"}))
+        def plan(auth=None):
+            return self.c.get(base+"/translation-plan",params=params,headers=auth or self.a)
+        def send(n,revision,key,expected=202):
+            r=self.c.post(ROOT+"/translate",headers={**self.a,"Idempotency-Key":key},
+                          json=dict(doc_id=item["doc_id"],**params,page=1,paragraph=n,
+                                    revision=revision,allow_external=True))
+            self.assertEqual(r.status_code,expected,r.text)
+            return r.json().get("job_id")
+        self.assertEqual(terms(0,"河岸",self.b).status_code,404)
+        self.assertEqual(plan(self.b).status_code,404)
+        self.assertEqual(terms(0,"河岸").json()["revision"],1)
+        self.assertEqual(terms(0,"银行").status_code,409)
+        self.assertEqual(terms(1,"河岸").json()["revision"],1)
+        with patch.object(translator,"translate",side_effect=[Result("河岸。",[],8),TimeoutError(),
+                 Result("其他。",[],8),Result("第三。",[],8),Result("银行。",[],8)]) as model:
+            first=send(1,1,"first")
+            model.assert_called_once_with("A bank.",{"bank":"河岸"})
+            send(2,1,"second")
+            p=plan().json()
+            self.assertEqual([x["state"] for x in p["items"]],["ready","failed","missing","unsupported"])
+            self.assertEqual(first,send(1,1,"cached"))
+            send(2,1,"resume")
+            send(3,1,"third")
+            self.assertEqual(plan().json()["ready"],3)
+            self.assertEqual(model.call_count,4)
+            self.assertEqual(terms(1,"银行").json()["revision"],2)
+            send(1,1,"stale",409)
+            p=plan().json()
+            self.assertEqual([x["state"] for x in p["items"]],["stale","ready","ready","unsupported"])
+            self.assertEqual(p["items"][0]["previous"],first)
+            old=self.c.get(ROOT+"/jobs/"+first+"/export",headers=self.a).json()
+            self.assertFalse(old["current"])
+            self.assertIn("术语 v1",old["translator"])
+            send(1,2,"fresh")
+            self.assertEqual(model.call_count,5)
+            model.assert_called_with("A bank.",{"bank":"银行"})
+            self.assertEqual(plan().json()["ready"],3)
+            send(4,2,"table",422)
+            self.remove(item)
+            self.assertEqual(plan().status_code,404)
+
     def test_translation(self):
         from backend.app.translator import Result, translator
         item = self.upload().json()
@@ -218,6 +269,222 @@ class Imports(unittest.TestCase):
             self.assertTrue(partial["papers"][0]["facts"])
             self.remove(b)
             post("compare",[a,b],404)
+
+    def test_study_design(self):
+        import numpy as np
+        papers=[]
+        for i in range(3):
+            item=self.upload(key=str(i),data=pdf(str(i))).json()
+            raw='<a id="pdf-page-1"></a>\n\n[PDF 第 1 页 / 共 1 页](./source.pdf#page=1)\n\nRecall changed.\n\nMore recall data.'
+            run_one(self.engine,lambda data,n:raw,UUID(item["job_id"]))
+            publish(self.engine,UUID(item["version"]),lambda texts:np.ones((len(texts),1024)))
+            papers.append(dict(doc_id=item["doc_id"],version=item["version"]))
+        def year(i,y,auth=None):
+            p=papers[i]
+            return self.c.put(ROOT+"/documents/"+p["doc_id"]+"/year",params={"version":p["version"]},
+                              headers=auth or self.a,json={"year":y}).status_code
+        self.assertEqual(year(0,2024,self.b),404)
+        self.assertEqual(year(0,9999),422)
+        self.assertEqual(year(0,2024),200)
+        self.assertEqual(year(1,2024),200)
+        def ask(key,code=200,**extra):
+            r=self.c.post(ROOT+"/research",json=dict(query="近年热点和下一步？",scope="selected",
+                    targets=papers,design=True,allow_external=True,**extra),
+                    headers={**self.a,"Idempotency-Key":key})
+            self.assertEqual(r.status_code,code,r.text)
+            return r.json()
+        proposal=dict(hypothesis="去噪能改善召回",basis="召回变化",refs=["E1.1","E2.1"],
+                      gap="未控制噪声",control="同一切分开启与关闭去噪",metric="Recall@5 差值",
+                      falsifier="多次重复后差值仍小于或等于零则不支持假设")
+        reply=dict(answer="召回发生变化 [E1.1][E2.1][E4.1]",incomplete=False,
+                   topics=[dict(name="Recall",refs=["E1.1","E4.1"]),dict(name="recall",refs=["E2.1"]),
+                           dict(name="fake",refs=["E77.1"])],proposal=proposal)
+        with patch("backend.app.search.encode",return_value=np.ones((1,1024))),patch("backend.app.chat.generate") as model:
+            model.return_value=json.dumps(reply),{}
+            first=ask("study")
+            self.assertEqual(ask("study"),first)
+            model.assert_called_once()
+            summary=first["study"]
+            self.assertEqual(summary["unknown"],1)
+            self.assertEqual(summary["distribution"],{"2024":2})
+            self.assertIn("本轮文库范围",summary["note"])
+            payload=model.call_args.args[0]
+            self.assertEqual(payload["evidence"]["E1.1"]["publication_year"],2024)
+            self.assertIsNone(payload["evidence"]["E3.1"]["publication_year"])
+            self.assertIn("非系统抽样",payload["sampling"])
+            self.assertEqual(summary["total"],3)
+            self.assertEqual(len(summary["topics"]),1)
+            self.assertEqual(summary["topics"][0]["papers"],["P1","P2"])
+            self.assertEqual(summary["topics"][0]["count"],2)
+            self.assertEqual(summary["proposal"],proposal)
+            ask("clarify",previous=first["turn_id"])
+            history=model.call_args.args[0]["previous"]
+            self.assertEqual(history["unverified_proposal"]["hypothesis"],proposal["hypothesis"])
+            self.assertNotIn("refs",history["unverified_proposal"])
+            for i,bad in enumerate([dict(proposal,refs=["E9.1"]),dict(proposal,falsifier=" ")]):
+                model.return_value=json.dumps(dict(reply,proposal=bad)),{}
+                result=ask("bad"+str(i))
+                self.assertIsNone(result["study"]["proposal"])
+                self.assertTrue(result["citations"])
+            self.assertEqual(year(1,2025),200)
+            ask("study",409)
+            ask("follow",409,previous=first["turn_id"])
+            changed=ask("changed")["study"]
+            self.assertEqual(changed["distribution"],{"2024":1,"2025":1})
+            self.assertEqual(changed["note"],summary["note"])
+            model.return_value=json.dumps(dict(answer="本样本的观察 [E1.1][E2.1][E3.1]",incomplete=False)),{}
+            narrow=ask("narrow")
+            self.assertEqual(narrow["status"],"answered")
+            self.assertIsNone(narrow["study"]["proposal"])
+            self.assertEqual(year(1,None),200)
+
+    def test_five_paper_discussion(self):
+        import numpy as np
+        texts = ["Recall improved on the validation split.", None,
+                 "Recall fell on noisy data.", "The telescope is blue.",
+                 "Recall increased with augmentation."]
+        papers = []
+        vectors = lambda texts: np.ones((len(texts),1024))
+        def ocr(text):
+            return '<a id="pdf-page-1"></a>\n\n[PDF 第 1 页 / 共 1 页](./source.pdf#page=1)\n\n'+text
+        for i,text in enumerate(texts):
+            item=self.upload(key=str(i),data=pdf(str(i)),name=f"paper{i}.pdf").json()
+            run_one(self.engine,lambda data,n:ocr(text) if text else "broken",UUID(item["job_id"]))
+            if text:
+                publish(self.engine,UUID(item["version"]),vectors)
+            papers.append(dict(doc_id=item["doc_id"],version=item["version"]))
+        def shelf(auth,include):
+            return self.c.get(ROOT+"/shelf",headers=auth,
+                              params={"include_unavailable":include}).json()["items"]
+        self.assertEqual(len(shelf(self.a,False)),4)
+        self.assertEqual(len(shelf(self.a,True)),5)
+        self.assertEqual(shelf(self.b,True),[])
+        self.assertEqual([x["availability"] for x in shelf(self.a,True) if not x["indexed"]],["parse_failed"])
+        def ask(key,targets=papers,expected=200,**extra):
+            r=self.c.post(ROOT+"/research",headers={**self.a,"Idempotency-Key":key},
+                          json=dict(query="Does recall always improve?",scope="selected",targets=targets,
+                                    allow_external=True,allow_lookup=True,**extra))
+            self.assertEqual(r.status_code,expected,r.text)
+            return r.json()
+        with patch("backend.app.search.encode",side_effect=vectors),patch("backend.app.chat.generate") as model:
+            failed=ask("failed",[papers[1]])
+            self.assertEqual((failed["model_calls"],failed["coverage"][0]["initial"]),(0,"parse_failed"))
+            foreign=self.upload(auth=self.b).json()
+            ask("other",[papers[0],dict(doc_id=foreign["doc_id"],version=foreign["version"])],404)
+            waiting=self.upload(key="wait",data=pdf("wait")).json()
+            target=dict(doc_id=waiting["doc_id"],version=waiting["version"])
+            self.assertEqual(ask("queued",[target])["coverage"][0]["initial"],"queued")
+            run_one(self.engine,lambda data,n:ocr("Offline"),UUID(waiting["job_id"]))
+            ask("queued",[target],409)
+            self.assertEqual(ask("noindex",[target])["coverage"][0]["initial"],"unindexed")
+            model.assert_not_called()
+            reply=dict(answer="两项提高 [E1.1][E4.1]，噪声集下降 [E2.1]。",incomplete=True,
+                       roles={"E1.1":"support","E2.1":"counterexample","E3.1":"support","E4.1":"support"},
+                       insufficient=["P4","P2","P9"])
+            model.return_value=json.dumps(reply),{"total_tokens":30}
+            result=ask("five")
+            payload=model.call_args.args[0]
+            self.assertEqual(list(payload["initial_retrieval"].values()).count("parse_failed"),1)
+            self.assertEqual({v["paper"] for v in payload["evidence"].values()},{"P1","P3","P4","P5"})
+            self.assertEqual(result["uncited"],["P2","P4"])
+            self.assertEqual((result["paper_count"],result["cited_count"],result["status"]),(5,3,"partial"))
+            rows=result["coverage"]
+            self.assertEqual([r["finding"] for r in rows],["cited","uncited","cited","insufficient","cited"])
+            self.assertEqual(rows[2]["roles"],{"E2.1":"counterexample"})
+            self.assertEqual(rows[3]["roles"],{})
+            self.assertEqual(ask("five"),result)
+            self.assertEqual(model.call_count,1)
+            for c in result["citations"]:
+                idx=int(c["paper"][1:])-1
+                self.assertEqual((c["version"],c["page"],c["quote"]),(papers[idx]["version"],1,texts[idx]))
+            reply["lookup"]=dict(paper="P2",tool="search",target="recall")
+            model.return_value=json.dumps(reply),{}
+            self.assertEqual(ask("blocked",previous=result["turn_id"])["stop"],"invalid_tool")
+            model.return_value=json.dumps(dict(answer="",incomplete=True,insufficient=["P1","P2","P3","P4","P5"])),{}
+            no_answer=ask("insufficient")
+            self.assertEqual(no_answer["status"],"insufficient")
+            self.assertEqual([r["finding"] for r in no_answer["coverage"]],
+                             ["insufficient","uncited","insufficient","insufficient","insufficient"])
+            self.remove(papers[1])
+            ask("five",expected=404)
+
+    def test_research_control(self):
+        import numpy as np
+        from backend.app import research
+        papers = []
+        for key in ["Alpha","Beta","Gamma"]:
+            item = self.upload(key=key,data=pdf(key)).json()
+            raw = '<a id="pdf-page-1"></a>\n\n[PDF 第 1 页 / 共 1 页](./source.pdf#page=1)\n\n'+key+' main.\n\nMore on '+key+'.'
+            run_one(self.engine,lambda data,n:raw,UUID(item["job_id"]))
+            publish(self.engine,UUID(item["version"]),lambda texts:np.ones((len(texts),1024)))
+            papers.append(dict(doc_id=item["doc_id"],version=item["version"]))
+        def post(key):
+            body=dict(query="main",scope="selected",targets=papers,top_k=3,
+                      allow_external=True,allow_lookup=True)
+            r=self.c.post(ROOT+"/research",headers={**self.a,"Idempotency-Key":key},json=body)
+            self.assertEqual(r.status_code,200,r.text)
+            return r.json()
+        def cancel(key,auth):
+            return self.c.post(ROOT+"/research/cancel",headers={**auth,"Idempotency-Key":key})
+        def stages(data):
+            return [p["initial"] for p in data["coverage"]]
+        def draft(text,lookup=False,tokens=10):
+            action=dict(paper="P2",tool="neighbors",target="E2.1") if lookup else None
+            return json.dumps(dict(answer=text,incomplete=lookup,lookup=action)),{"total_tokens":tokens}
+        vectors=np.ones((1,1024))
+        with patch("backend.app.search.encode",return_value=vectors) as encode,patch("backend.app.chat.generate") as model:
+            with patch.object(research,"TIME_LIMIT",0):
+                expired=post("expired")
+                self.assertEqual(expired["stop"],"deadline")
+                self.assertEqual(stages(expired),["not_started"]*3)
+                encode.assert_not_called()
+            def interrupt(texts):
+                self.assertEqual(cancel("interrupt",self.b).status_code,404)
+                self.assertEqual(cancel("interrupt",self.a).json()["status"],"cancelling")
+                return vectors
+            encode.side_effect=interrupt
+            cancelled=post("interrupt")
+            self.assertEqual(stages(cancelled),["retrieved","not_started","not_started"])
+            self.assertEqual(cancelled["stop"],"cancelled")
+            self.assertEqual(post("interrupt"),cancelled)
+            self.assertEqual(cancel("interrupt",self.a).json()["status"],"finished")
+            encode.side_effect=RuntimeError()
+            failure=post("allfail")
+            self.assertEqual(stages(failure),["failed"]*3)
+            self.assertEqual(failure["model_calls"],0)
+            model.assert_not_called()
+            encode.side_effect=[vectors,RuntimeError(),vectors]
+            model.return_value=draft("Alpha [E1.1] Gamma [E2.1]")
+            partial=post("partial")
+            self.assertEqual(stages(partial),["retrieved","failed","retrieved"])
+            self.assertEqual(partial["uncited"],["P2"])
+            self.assertEqual(partial["status"],"partial")
+            self.assertEqual(partial["coverage"][2]["references"],["E2.1"])
+            encode.side_effect=[vectors,RuntimeError(),vectors,vectors]
+            request=dict(answer="Alpha [E1.1]",incomplete=True,
+                         lookup=dict(paper="P2",tool="search",target="Beta"))
+            model.side_effect=[(json.dumps(request),{"total_tokens":10}),
+                               draft("Alpha [E1.1] Beta [E6.1] Gamma [E2.1]")]
+            recovered=post("recover")
+            self.assertEqual(recovered["model_calls"],2)
+            self.assertEqual(recovered["uncited"],[])
+            self.assertEqual(recovered["citations"][1]["version"],papers[1]["version"])
+            self.assertEqual(stages(recovered)[1],"failed")
+            self.assertEqual(recovered["coverage"][1]["references"],["E6.1"])
+            encode.side_effect=None
+            model.side_effect=None
+            model.return_value=draft("Alpha [E1.1]",True,12000)
+            limit=post("limit")
+            self.assertEqual((limit["stop"],limit["model_calls"],limit["lookups"]),("token_limit",1,[]))
+            def second(payload,**kwargs):
+                if "E6.1" not in payload["evidence"]:
+                    return draft("Alpha [E1.1]",True)
+                self.assertEqual(cancel("late",self.a).status_code,200)
+                return draft("Late [E2.1]")
+            model.side_effect=second
+            late=post("late")
+            self.assertEqual((late["stop"],late["answer"],late["model_calls"]),("cancelled","Alpha [E1.1]",2))
+            self.assertEqual(late["citations"][0]["version"],papers[0]["version"])
 
     def test_research(self):
         import numpy as np

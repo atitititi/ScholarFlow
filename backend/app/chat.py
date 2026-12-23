@@ -59,12 +59,15 @@ LOOKUP_PROMPT = """
 
 
 def generate(payload, *, planning=False, timeout=45, system=None):
+    model_name, base_url = config.model_settings()
     with tracing_context(enabled=False), httpx.Client(trust_env=False, follow_redirects=False) as client:
-        model = ChatOpenAI(model=config.MODEL, base_url=config.BASE_URL,
-                           api_key=config.api_key(interactive=False), http_client=client,
+        model = ChatOpenAI(model=model_name, base_url=base_url,
+                           api_key=config.api_key(interactive=False, base_url=base_url), http_client=client,
                            use_responses_api=False, timeout=timeout, max_tokens=900,
                            max_retries=0, http_socket_options=())
         prompt = system or PROMPT + (LOOKUP_PROMPT if planning else "")
+        if not system:
+            prompt += "\n仅能据此讨论当前论文。不能用局部证据推断领域热度或时间趋势。"
         msg = model.invoke([("system", prompt), ("user", json.dumps(payload, ensure_ascii=False))])
     usage = msg.usage_metadata or {}
     return msg.content, {k: usage.get(k) for k in ("input_tokens", "output_tokens", "total_tokens")}
@@ -203,6 +206,7 @@ def respond(db, uid, q, key):
 
         try:
             if q.allow_lookup:
+                model_name, base_url = config.model_settings()
                 with tracing_context(enabled=False):
                     state = followup.run(sources, ask=ask, read=read, check=checked,
                                          excerpt=excerpts, deadline=deadline)
